@@ -1,44 +1,133 @@
 import CoreGraphics
+import Foundation
+
+struct ShellAction: Equatable {
+    let command: String
+    let copySelection: Bool
+}
 
 enum ButtonAction {
     case mouseButton(UInt32)
     case keyCombo(key: CGKeyCode, modifiers: CGEventFlags)
+    case shell(ShellAction)
     case passThrough
+}
+
+let syntheticEventMarker: Int64 = 0x4D52_5359_4E54
+
+func makeKeyComboEvents(key: CGKeyCode, modifiers: CGEventFlags, source: CGEventSource?) -> [CGEvent] {
+    var fixedModifiers = modifiers
+    if modifiers.contains(.maskControl) {
+        fixedModifiers.insert(.maskSecondaryFn)
+    }
+
+    return [true, false].compactMap { isDown in
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown) else {
+            return nil
+        }
+        event.flags = fixedModifiers
+        event.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+        return event
+    }
+}
+
+func postKeyCombo(key: CGKeyCode, modifiers: CGEventFlags, source: CGEventSource?) {
+    let events = makeKeyComboEvents(key: key, modifiers: modifiers, source: source)
+    guard events.count == 2 else { return }
+
+    events[0].post(tap: .cghidEventTap)
+    usleep(10000)
+    events[1].post(tap: .cghidEventTap)
+}
+
+final class ShellActionExecutor {
+    private static let copyKeyCode: CGKeyCode = 8
+
+    private let queue = DispatchQueue(label: "mouse-remapper.shell-action")
+    private let selectionCapture: SelectionCapture
+
+    init(eventSource: CGEventSource?) {
+        selectionCapture = SelectionCapture {
+            postKeyCombo(key: Self.copyKeyCode, modifiers: .maskCommand, source: eventSource)
+        }
+    }
+
+    func perform(_ action: ShellAction) {
+        queue.async { [selectionCapture] in
+            let selection = action.copySelection ? selectionCapture.capture() : nil
+            ShellCommandRunner.run(action.command, selection: selection)
+        }
+    }
 }
 
 class EventHandler {
     private let config: Config
     private let buttonMap: [UInt32: ButtonAction]
     private let eventSource: CGEventSource?
+    private let keyMap: [UInt16: ButtonAction]
+    private let runShell: (ShellAction) -> Void
 
-    init(config: Config) {
+    var hasKeyMappings: Bool { !keyMap.isEmpty }
+
+    init(config: Config, runShell: ((ShellAction) -> Void)? = nil) {
         self.config = config
         self.buttonMap = Self.buildButtonMap(from: config)
-        self.eventSource = CGEventSource(stateID: .hidSystemState)
+        self.keyMap = Self.buildKeyMap(from: config)
+        let eventSource = CGEventSource(stateID: .hidSystemState)
+        self.eventSource = eventSource
+        if let runShell {
+            self.runShell = runShell
+        } else {
+            let executor = ShellActionExecutor(eventSource: eventSource)
+            self.runShell = executor.perform
+        }
     }
     
     private static func buildButtonMap(from config: Config) -> [UInt32: ButtonAction] {
         var map: [UInt32: ButtonAction] = [:]
-        
         for mapping in config.buttonMappings {
-            switch mapping.action.type {
-            case "key":
-                if let keyCode = mapping.action.keyCode {
-                    let modifiers = parseModifiers(mapping.action.modifiers ?? [])
-                    map[mapping.button] = .keyCombo(key: CGKeyCode(keyCode), modifiers: modifiers)
-                }
-            case "mouse":
-                if let mouseButton = mapping.action.mouseButton {
-                    map[mapping.button] = .mouseButton(mouseButton)
-                }
-            case "passthrough":
-                map[mapping.button] = .passThrough
-            default:
-                print("Unknown action type: \(mapping.action.type)")
-            }
+            map[mapping.button] = buildAction(mapping.action, source: "button \(mapping.button)")
         }
-        
         return map
+    }
+
+    private static func buildKeyMap(from config: Config) -> [UInt16: ButtonAction] {
+        var map: [UInt16: ButtonAction] = [:]
+        for mapping in config.keyMappings ?? [] {
+            let source = "key \(mapping.keyCode)"
+            let action = buildAction(mapping.action, source: source)
+            if case .mouseButton = action {
+                print("Mouse button action is not supported for \(source); skipped")
+                continue
+            }
+            map[mapping.keyCode] = action
+        }
+        return map
+    }
+
+    private static func buildAction(_ action: Config.ActionConfig, source: String) -> ButtonAction? {
+        switch action.type {
+        case "key":
+            if let keyCode = action.keyCode {
+                let modifiers = parseModifiers(action.modifiers ?? [])
+                return .keyCombo(key: CGKeyCode(keyCode), modifiers: modifiers)
+            }
+        case "mouse":
+            if let mouseButton = action.mouseButton {
+                return .mouseButton(mouseButton)
+            }
+        case "shell":
+            if let command = action.command,
+               !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .shell(ShellAction(command: command, copySelection: action.copySelection ?? false))
+            }
+            print("Shell mapping for \(source) has no command; skipped")
+        case "passthrough":
+            return .passThrough
+        default:
+            print("Unknown action type: \(action.type)")
+        }
+        return nil
     }
     
     private static func parseModifiers(_ modifiers: [String]) -> CGEventFlags {
@@ -61,15 +150,26 @@ class EventHandler {
     }
     
     func handleEvent(_ event: CGEvent) -> CGEvent? {
+        if event.getIntegerValueField(.eventSourceUserData) == syntheticEventMarker {
+            return event
+        }
+
         let type = event.type
         
         if type == .scrollWheel {
             return handleScrollEvent(event)
         }
+
+        if type == .keyDown || type == .keyUp {
+            return handleKeyEvent(event, isDown: type == .keyDown)
+        }
         
         let buttonNumber = UInt32(event.getIntegerValueField(.mouseEventButtonNumber))
         
         guard let action = buttonMap[buttonNumber] else {
+            if type == .otherMouseDown && buttonNumber > 2 {
+                print("Button \(buttonNumber) pressed (unmapped)")
+            }
             return event
         }
         
@@ -83,11 +183,41 @@ class EventHandler {
                 sendKeyCombo(key: key, modifiers: modifiers)
             }
             return nil
+        case .shell(let shellAction):
+            if isDown {
+                runShell(shellAction)
+            }
+            return nil
         case .passThrough:
             return event
         }
     }
     
+    private func handleKeyEvent(_ event: CGEvent, isDown: Bool) -> CGEvent? {
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        guard let action = keyMap[keyCode] else {
+            return event
+        }
+
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let fires = isDown && !isRepeat
+
+        switch action {
+        case .keyCombo(let key, let modifiers):
+            if fires {
+                sendKeyCombo(key: key, modifiers: modifiers)
+            }
+            return nil
+        case .shell(let shellAction):
+            if fires {
+                runShell(shellAction)
+            }
+            return nil
+        case .mouseButton, .passThrough:
+            return event
+        }
+    }
+
     private func handleScrollEvent(_ event: CGEvent) -> CGEvent? {
         let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous)
         let isTrackpad = isContinuous != 0
@@ -112,26 +242,7 @@ class EventHandler {
     }
     
     private func sendKeyCombo(key: CGKeyCode, modifiers: CGEventFlags) {
-        var fixedModifiers = modifiers
-        if modifiers.contains(.maskControl) {
-            fixedModifiers.insert(.maskSecondaryFn)
-        }
-
-        guard let keyDown = CGEvent(keyboardEventSource: eventSource, virtualKey: key, keyDown: true) else {
-            return
-        }
-
-        keyDown.flags = fixedModifiers
-        keyDown.post(tap: .cghidEventTap)
-
-        usleep(10000)
-
-        guard let keyUp = CGEvent(keyboardEventSource: eventSource, virtualKey: key, keyDown: false) else {
-            return
-        }
-
-        keyUp.flags = fixedModifiers
-        keyUp.post(tap: .cghidEventTap)
+        postKeyCombo(key: key, modifiers: modifiers, source: eventSource)
     }
     
     private func eventTypeForButton(_ button: UInt32, isDown: Bool) -> CGEventType {
@@ -149,6 +260,9 @@ class EventHandler {
         var lines: [String] = []
         for (button, action) in buttonMap.sorted(by: { $0.key < $1.key }) {
             lines.append("  \(buttonName(button)) -> \(actionDescription(action))")
+        }
+        for (keyCode, action) in keyMap.sorted(by: { $0.key < $1.key }) {
+            lines.append("  \(keyName(keyCode)) -> \(actionDescription(action))")
         }
         return lines.joined(separator: "\n")
     }
@@ -176,6 +290,9 @@ class EventHandler {
             if modifiers.contains(.maskCommand) { parts.append("Cmd") }
             parts.append(keyName(key))
             return parts.joined(separator: "+")
+        case .shell(let shellAction):
+            let selection = shellAction.copySelection ? " (with selection)" : ""
+            return "Shell\(selection): \(shellAction.command)"
         case .passThrough:
             return "Pass through"
         }
@@ -192,6 +309,7 @@ class EventHandler {
         case 49: return "Space"
         case 51: return "Delete"
         case 36: return "Return"
+        case 79: return "F18"
         default: return "Key \(keyCode)"
         }
     }

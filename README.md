@@ -145,6 +145,45 @@ Each button mapping has:
 }
 ```
 
+4. **Shell Command** (`type: "shell"`):
+```json
+{
+  "button": 6,
+  "action": {
+    "type": "shell",
+    "copySelection": true,
+    "command": "key=$(grep -oE '[A-Z][A-Z0-9]+-[0-9]+' | head -1); [ -n \"$key\" ] && open \"https://example.atlassian.net/browse/$key\""
+  }
+}
+```
+- `command` runs with `/bin/zsh -c` when the button is pressed. `/opt/homebrew/bin` and
+  `/usr/local/bin` are prepended to `PATH`. Output and non-zero exits go to the daemon log.
+- `copySelection` (default `false`) passes the selected text to the command, on stdin and as
+  `$MR_SELECTION`. The selection is read through Accessibility; apps that do not expose it
+  (Slack, VS Code, most terminals) get a simulated ⌘C, and the previous clipboard is put back.
+  `$MR_SELECTION` is left empty for selections over 128 KiB (the environment counts against the
+  system's argument limit); stdin always carries the full text.
+- Commands run with `LANG=en_US.UTF-8` unless a locale is already set, so tools such as `pbcopy`
+  handle non-ASCII text.
+- Commands do not inherit MouseRemapper's Accessibility permission: they are started with macOS
+  responsibility disclaimed (as terminals do), so a command that needs a privacy permission, such
+  as `osascript` driving System Events, gets its own prompt. They also get default signal handling
+  and none of the daemon's open files except stdin, stdout and stderr.
+
+**Key Mappings** (`keyMappings`, optional): trigger any action except `mouse` from a key, for
+example a mouse button that the mouse's own software sends as F18. The key's down, repeat and up
+events are swallowed; the action runs once per press. Keyboard events are only tapped when at least
+one key mapping is configured.
+```json
+"keyMappings": [
+  { "keyCode": 79, "action": { "type": "shell", "copySelection": true, "command": "..." } }
+]
+```
+F13–F20 key codes: F13=105, F14=107, F15=113, F16=106, F17=64, F18=79, F19=80, F20=90.
+
+To find a button's number, press it and check `make logs`: unmapped buttons above 2 are logged as
+`Button N pressed (unmapped)`.
+
 ### Key Codes Reference
 
 Common key codes for use in configuration:

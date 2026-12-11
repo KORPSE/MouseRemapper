@@ -66,6 +66,8 @@ func promptAccessibilityPermissions() {
 }
 
 // Main execution
+setvbuf(stdout, nil, _IOLBF, 0)
+
 let (configPath, shouldGenerate, shouldShowHelp) = parseArguments()
 
 if shouldShowHelp {

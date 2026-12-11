@@ -36,7 +36,7 @@ class MouseRemapper {
     }
     
     private func createEventTap() {
-        let eventMask = (1 << CGEventType.leftMouseDown.rawValue) |
+        var eventMask = (1 << CGEventType.leftMouseDown.rawValue) |
                        (1 << CGEventType.leftMouseUp.rawValue) |
                        (1 << CGEventType.rightMouseDown.rawValue) |
                        (1 << CGEventType.rightMouseUp.rawValue) |
@@ -45,6 +45,9 @@ class MouseRemapper {
                        (1 << CGEventType.scrollWheel.rawValue) |
                        (1 << CGEventType.tapDisabledByTimeout.rawValue) |
                        (1 << CGEventType.tapDisabledByUserInput.rawValue)
+        if eventHandler.hasKeyMappings {
+            eventMask |= (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        }
         
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
